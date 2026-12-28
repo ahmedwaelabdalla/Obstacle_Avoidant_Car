@@ -1,84 +1,34 @@
 #include <stdint.h>
 #include "stm32F446re.h"
 #include "stm32F446re_gpio.h"
+#include "stm32F446re_tim.h"
+#include "motor_pwm.h"
 
 // ==========================================
 // Pin Mapping:
-// EnA (En1) -> D11 --> PA_7  (Left motor enable)
-// IN1       -> D8  --> PA_9  (Left motor direction 1)
-// IN2       -> D9  --> PC_7  (Left motor direction 2)
-// IN3       -> D6  --> PB_10 (Right motor direction 1)
-// IN4       -> D7  --> PA_8  (Right motor direction 2)
-// EnB       -> D10 --> PB_6  (Right motor enable)
+// SleepA      -> D11 --> PA_7  (Left motor enable)
+// INA1      -> D8  --> PA_9  (Left motor direction 1)
+// INA2     -> D9  --> PC_7  (Left motor direction 2)
+// INB1     -> D6  --> PB_10 (Right motor direction 1)
+// INB2     -> D4  --> PB5  (Right motor direction 2)
+// SleepB      -> D10 --> PB_6  (Right motor enable)
+// Trig     -> D7  --> PA_8  (Ultrasonic trigger)
+// Echo     -> D2  --> PA_10 (Ultrasonic echo)
 // ==========================================
 
-#define PWM_STEP 500
 
-/**************************************************************************************
- * @fn          - move_forward
- * @brief       - Sets directional inputs to drive robot forward
- *************************************************************************************/
-void move_forward(void)
-{
-	// Left motor forward
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_9, DISABLE);  // IN1 (PA9) = LOW
-	GPIO_WriteToOutputPin(GPIOC, GPIO_PIN_NO_7, ENABLE);   // IN2 (PC7) = HIGH
+/*
+ * To move forward:
+ * Left motor: Forward: Red positive. Backword: black positive
+ * Right motor: Forward: red Positive. Backword: black positive
+ */
 
-	// Right motor forward
-	GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_10, ENABLE);  // IN3 (PB10) = HIGH
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_8, DISABLE);  // IN4 (PA8)  = LOW
-}
 
-/**************************************************************************************
- * @fn          - move_backword
- * @brief       - Reverses directional inputs to drive robot backward
- *************************************************************************************/
-void move_backword(void)
-{
-	// Left motor backward
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_9, ENABLE);   // IN1 (PA9) = HIGH
-	GPIO_WriteToOutputPin(GPIOC, GPIO_PIN_NO_7, DISABLE);  // IN2 (PC7) = LOW
+#define ECHO_TIMEOUT_US		30000	// 30 ms: longer than this means "no object"
+#define STOP_DISTANCE_CM	30		// closer than this -> avoid
 
-	// Right motor backward
-	GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_10, DISABLE); // IN3 (PB10) = LOW
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_8, ENABLE);   // IN4 (PA8)  = HIGH
-}
+volatile uint32_t distance_cm;		// 0 = no object
 
-/**************************************************************************************
- * @fn          - move_brake
- * @brief       - Performs active electrical brake by pulling all motor inputs HIGH
- *************************************************************************************/
-void move_brake(void)
-{
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_9, ENABLE);   // IN1
-	GPIO_WriteToOutputPin(GPIOC, GPIO_PIN_NO_7, ENABLE);   // IN2
-	GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_10, ENABLE);  // IN3
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_8, ENABLE);   // IN4
-}
-
-/**************************************************************************************
- * @fn          - turn_right
- * @brief       - In-place right turn (Left forward, Right backward)
- *************************************************************************************/
-void turn_right(void)
-{
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_9, DISABLE);  // IN1 = LOW
-	GPIO_WriteToOutputPin(GPIOC, GPIO_PIN_NO_7, ENABLE);   // IN2 = HIGH
-	GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_10, DISABLE); // IN3 = LOW
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_8, ENABLE);   // IN4 = HIGH
-}
-
-/**************************************************************************************
- * @fn          - turn_left
- * @brief       - In-place left turn (Left backward, Right forward)
- *************************************************************************************/
-void turn_left(void)
-{
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_9, ENABLE);   // IN1 = HIGH
-	GPIO_WriteToOutputPin(GPIOC, GPIO_PIN_NO_7, DISABLE);  // IN2 = LOW
-	GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_10, ENABLE);  // IN3 = HIGH
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_8, DISABLE);  // IN4 = LOW
-}
 
 /**************************************************************************************
  * @fn          - delay
@@ -86,121 +36,75 @@ void turn_left(void)
  *************************************************************************************/
 void delay(void)
 {
-	for (volatile uint32_t i = 0; i < 1000000; i++);
+	for (volatile uint32_t i = 0; i < 500000; i++);
 }
+
 
 /**************************************************************************************
- * @fn          - move_forward_speed
- * @brief       - Moves forward at specified speed (0-10) using software PWM
+ * @fn          - get_distance_cm
+ * @brief       - One ultrasonic measurement, returns distance in cm (0 = no object)
  *************************************************************************************/
-void move_forward_speed(uint8_t speed, uint32_t duration_ms)
+uint32_t get_distance_cm(void)
 {
-	if (speed > 10) speed = 10;
+	uint32_t result = 0;
 
-	move_forward();
+	// 1. Trig pulse: high for 10 us, then low
+	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_8, GPIO_PIN_SET);
+	TIME_Delay_us(10);
+	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_8, GPIO_PIN_RESET);
 
-	uint32_t cycles = (duration_ms * 800) / 1000;
-
-	for (uint32_t c = 0; c < cycles; c++)
+	// 2. wait for Echo to go high (with a timeout)
+	uint32_t t0 = TIME_Now_us();
+	while (GPIO_ReadFromInputPin(GPIOA, GPIO_PIN_NO_10) == 0)
 	{
-		// PWM ON phase
-		if (speed > 0)
+		if ((uint32_t)(TIME_Now_us() - t0) > ECHO_TIMEOUT_US)
 		{
-			GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_7, ENABLE);   // EnA (PA7) ON
-			GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_6, ENABLE);   // EnB (PB6) ON
-			for (volatile uint32_t i = 0; i < speed * PWM_STEP; i++);
-		}
-
-		// PWM OFF phase
-		if (speed < 10)
-		{
-			GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_7, DISABLE);  // EnA (PA7) OFF
-			GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_6, DISABLE);  // EnB (PB6) OFF
-			for (volatile uint32_t i = 0; i < (10 - speed) * PWM_STEP; i++);
+			break;
 		}
 	}
-}
 
-/**************************************************************************************
- * @fn          - move_backword_speed
- * @brief       - Moves backward at specified speed (0-10) using software PWM
- *************************************************************************************/
-void move_backword_speed(uint8_t speed, uint32_t duration_ms)
-{
-	if (speed > 10) speed = 10;
-
-	move_backword();
-
-	uint32_t cycles = (duration_ms * 800) / 1000;
-
-	for (uint32_t c = 0; c < cycles; c++)
+	if (GPIO_ReadFromInputPin(GPIOA, GPIO_PIN_NO_10) != 0)		// Echo really went high
 	{
-		// PWM ON phase
-		if (speed > 0)
+		// 3. time how long Echo stays high (with a timeout)
+		uint32_t start = TIME_Now_us();
+		while (GPIO_ReadFromInputPin(GPIOA, GPIO_PIN_NO_10) != 0)
 		{
-			GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_7, ENABLE);   // EnA (PA7) ON
-			GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_6, ENABLE);   // EnB (PB6) ON
-			for (volatile uint32_t i = 0; i < speed * PWM_STEP; i++);
+			if ((uint32_t)(TIME_Now_us() - start) > ECHO_TIMEOUT_US)
+			{
+				break;
+			}
 		}
+		uint32_t elapsed = (uint32_t)(TIME_Now_us() - start);
 
-		// PWM OFF phase
-		if (speed < 10)
+		// 4. distance in cm (only if Echo went low before the timeout)
+		if (elapsed <= ECHO_TIMEOUT_US)
 		{
-			GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_7, DISABLE);  // EnA (PA7) OFF
-			GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_6, DISABLE);  // EnB (PB6) OFF
-			for (volatile uint32_t i = 0; i < (10 - speed) * PWM_STEP; i++);
+			result = elapsed / 58;
 		}
 	}
+
+	// 5. pause so an old echo can't confuse the next measurement
+	TIME_Delay_us(60000);
+
+	return result;
 }
+
+
+void CAR_Forward(int16_t speed)   { MOTOR_SetLeft( speed); MOTOR_SetRight( speed); }
+void CAR_Backward(int16_t speed)  { MOTOR_SetLeft(-speed); MOTOR_SetRight(-speed); }
+void CAR_Left(int16_t speed)      { MOTOR_SetLeft(-speed); MOTOR_SetRight( speed); }
+void CAR_Right(int16_t speed)     { MOTOR_SetLeft( speed); MOTOR_SetRight(-speed); }
+
 
 int main(void)
 {
+
 	// Enable peripheral clocks for GPIO ports A, B, and C
-	GPIO_PeriClockControl(GPIOA, ENABLE);
+ 	GPIO_PeriClockControl(GPIOA, ENABLE);
 	GPIO_PeriClockControl(GPIOB, ENABLE);
 	GPIO_PeriClockControl(GPIOC, ENABLE);
 
-	// IN1 -> D8 (PA9)
-	GPIO_Handle_t GPIO_HBridge_In1;
-	GPIO_HBridge_In1.pGPIOx = GPIOA;
-	GPIO_HBridge_In1.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_NO_9;
-	GPIO_HBridge_In1.GPIO_PinConfig.GPIO_PinMode = GPIO_MODE_OUT;
-	GPIO_HBridge_In1.GPIO_PinConfig.GPIO_PinPuPdControl = GPIO_NO_PUPD;
-	GPIO_HBridge_In1.GPIO_PinConfig.GPIO_PinOPType = GPIO_OP_TYPE_PP;
-	GPIO_HBridge_In1.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_MEDIUM;
-	GPIO_Init(&GPIO_HBridge_In1);
-
-	// IN2 -> D9 (PC7)
-	GPIO_Handle_t GPIO_HBridge_In2;
-	GPIO_HBridge_In2.pGPIOx = GPIOC;
-	GPIO_HBridge_In2.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_NO_7;
-	GPIO_HBridge_In2.GPIO_PinConfig.GPIO_PinMode = GPIO_MODE_OUT;
-	GPIO_HBridge_In2.GPIO_PinConfig.GPIO_PinOPType = GPIO_OP_TYPE_PP;
-	GPIO_HBridge_In2.GPIO_PinConfig.GPIO_PinPuPdControl = GPIO_NO_PUPD;
-	GPIO_HBridge_In2.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_MEDIUM;
-	GPIO_Init(&GPIO_HBridge_In2);
-
-	// IN3 -> D6 (PB10)
-	GPIO_Handle_t GPIO_HBridge_In3;
-	GPIO_HBridge_In3.pGPIOx = GPIOB;
-	GPIO_HBridge_In3.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_NO_10;
-	GPIO_HBridge_In3.GPIO_PinConfig.GPIO_PinMode = GPIO_MODE_OUT;
-	GPIO_HBridge_In3.GPIO_PinConfig.GPIO_PinOPType = GPIO_OP_TYPE_PP;
-	GPIO_HBridge_In3.GPIO_PinConfig.GPIO_PinPuPdControl = GPIO_NO_PUPD;
-	GPIO_HBridge_In3.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_MEDIUM;
-	GPIO_Init(&GPIO_HBridge_In3);
-
-	// IN4 -> D7 (PA8)
-	GPIO_Handle_t GPIO_HBridge_In4;
-	GPIO_HBridge_In4.pGPIOx = GPIOA;
-	GPIO_HBridge_In4.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_NO_8;
-	GPIO_HBridge_In4.GPIO_PinConfig.GPIO_PinMode = GPIO_MODE_OUT;
-	GPIO_HBridge_In4.GPIO_PinConfig.GPIO_PinOPType = GPIO_OP_TYPE_PP;
-	GPIO_HBridge_In4.GPIO_PinConfig.GPIO_PinPuPdControl = GPIO_NO_PUPD;
-	GPIO_HBridge_In4.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_MEDIUM;
-	GPIO_Init(&GPIO_HBridge_In4);
-
-	// EnA (En1) -> D11 (PA7)
+	// SleepA  -> D11 (PA7)
 	GPIO_Handle_t GPIO_HBridge_EnA;
 	GPIO_HBridge_EnA.pGPIOx = GPIOA;
 	GPIO_HBridge_EnA.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_NO_7;
@@ -210,7 +114,7 @@ int main(void)
 	GPIO_HBridge_EnA.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_MEDIUM;
 	GPIO_Init(&GPIO_HBridge_EnA);
 
-	// EnB -> D10 (PB6)
+	//SleepB -> D10 (PB6)
 	GPIO_Handle_t GPIO_HBridge_EnB;
 	GPIO_HBridge_EnB.pGPIOx = GPIOB;
 	GPIO_HBridge_EnB.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_NO_6;
@@ -220,17 +124,64 @@ int main(void)
 	GPIO_HBridge_EnB.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_MEDIUM;
 	GPIO_Init(&GPIO_HBridge_EnB);
 
+	// Trig -> D7 (PA8)
+	GPIO_Handle_t GPIO_Trig = {0};
+	GPIO_Trig.pGPIOx = GPIOA;
+	GPIO_Trig.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_NO_8;
+	GPIO_Trig.GPIO_PinConfig.GPIO_PinMode = GPIO_MODE_OUT;
+	GPIO_Trig.GPIO_PinConfig.GPIO_PinPuPdControl = GPIO_NO_PUPD;
+	GPIO_Trig.GPIO_PinConfig.GPIO_PinOPType = GPIO_OP_TYPE_PP;
+	GPIO_Trig.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_MEDIUM;
+	GPIO_Init(&GPIO_Trig);
+
+	// Echo -> D2 (PA10)
+	GPIO_Handle_t GPIO_Echo = {0};
+	GPIO_Echo.pGPIOx = GPIOA;
+	GPIO_Echo.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_NO_10;
+	GPIO_Echo.GPIO_PinConfig.GPIO_PinMode = GPIO_MODE_IN;
+	GPIO_Echo.GPIO_PinConfig.GPIO_PinPuPdControl = GPIO_NO_PUPD;
+	GPIO_Echo.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_MEDIUM;
+	GPIO_Init(&GPIO_Echo);
+
 	// Initialize Enables HIGH
-	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_7, ENABLE);   // EnA
-	GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_6, ENABLE);   // EnB
+	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_7, ENABLE);   // SleepA
+	GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_6, ENABLE);   // SleeoB
+
+	GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_8, GPIO_PIN_RESET);   // Trig starts low
+
+	TIME_Init_1us();	// start the 1 microsecond stopwatch
+	MOTOR_PWM_Init();
+
+	MOTOR_Brake();
+	delay();
 
 	while (1)
 	{
-	    GPIO_WriteToOutputPin(GPIOA, GPIO_PIN_NO_7, ENABLE);
-	    GPIO_WriteToOutputPin(GPIOB, GPIO_PIN_NO_6, ENABLE);
+		distance_cm = get_distance_cm();
 
-	    move_forward();
+		if (distance_cm > 0 && distance_cm < STOP_DISTANCE_CM)
+		{
+			// obstacle: stop, back up, turn
+			MOTOR_Brake();
+			delay();
+			delay();
+			CAR_Backward(70);
+			delay();
+			MOTOR_Brake();
+			delay();
+			delay();
+			CAR_Right(70);
+			delay();
+			MOTOR_Brake();
+			delay();
+			delay();
 
-	    delay();
+
+
+		}
+		else
+		{
+			CAR_Forward(70);
+		}
 	}
 }
