@@ -2,7 +2,7 @@
 #include "stm32F446re.h"
 #include "stm32F446re_gpio.h"
 #include "stm32F446re_tim.h"
-#include "motor_pwm.h"
+#include "motor_PWM.h"
 
 // ==========================================
 // Pin Mapping:

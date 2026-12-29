@@ -2,7 +2,7 @@
  * motor_pwm.c
  */
 
-#include "motor_pwm.h"
+#include "motor_PWM.h"
 
 
 /* ---------- private helpers ---------- */
